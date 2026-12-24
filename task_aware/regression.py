@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .conformance import cases
+from .core import _load_json
 from .evaluate import validate
 from .metrics import usable_trace_event
 
@@ -58,7 +59,7 @@ def select(events, recipes):
 def read_events(lines):
     for line in lines:
         try:
-            yield json.loads(line.decode("utf-8"))
+            yield _load_json(line.decode("utf-8"))
         except (ValueError, RecursionError):
             yield None
 

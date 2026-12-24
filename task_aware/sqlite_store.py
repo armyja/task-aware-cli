@@ -1,12 +1,11 @@
 """Single-host snapshot compare-and-swap. No transaction spans a handler call."""
 from contextlib import closing
-import json
 import math
 from pathlib import Path
 import sqlite3
 import uuid
 
-from .core import TaskState, compact_json, utc_ts, validate_snapshot
+from .core import TaskState, _decode_snapshot, _decode_trace, compact_json, utc_ts, validate_snapshot
 
 
 class SnapshotConflict(RuntimeError):
@@ -22,6 +21,7 @@ class SQLiteStore:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.timeout = timeout
+        self.last_skipped_trace_lines = 0
         with self._open() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -47,7 +47,7 @@ class SQLiteStore:
         if row is None:
             raise FileNotFoundError("task not found")
         revision, body = row
-        data = validate_snapshot(json.loads(body), task_id, self.path.name)
+        data = _decode_snapshot(body, task_id, self.path.name)
         task = TaskState.from_dict(data)
         # A store-local token. Excluded from public snapshots, responses and logs.
         task._sqlite_token = (self.path, task_id, revision)
@@ -61,7 +61,7 @@ class SQLiteStore:
         if token is not None and token[:2] != key:
             raise SnapshotConflict("snapshot belongs to another task or database")
         task.updated_at = utc_ts()
-        body = compact_json(task.to_dict())
+        body = compact_json(validate_snapshot(task.to_dict(), task.task_id, self.path.name))
         revision = uuid.uuid4().hex
         with self._open() as db:
             if token is None:
@@ -92,6 +92,8 @@ class SQLiteStore:
         query += " ORDER BY seq DESC LIMIT ?"
         args.append(-1 if limit is None else limit)
         with self._open() as db:
-            events = [json.loads(row[0]) for row in db.execute(query, args)]
+            # Decode per record so one malformed TEXT value cannot abort the cursor.
+            db.text_factory = bytes
+            events, self.last_skipped_trace_lines = _decode_trace(row[0] for row in db.execute(query, args))
         events.reverse()
         return events

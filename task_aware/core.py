@@ -32,7 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 
 from .params import ParamSpec
@@ -47,7 +47,33 @@ def utc_ts() -> float:
 
 def compact_json(obj: Any) -> str:
     """Serialize compact JSON with no wasted whitespace (saves tokens)."""
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _finite_float(token: str) -> float:
+    # JSON numbers such as 1e999 can also overflow the runtime's float range.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _load_json(text: str) -> Any:
+    return json.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+
+
+def _decode_trace(records: Iterable[bytes]) -> Tuple[List[Dict[str, Any]], int]:
+    rows, skipped = [], 0
+    for raw in records:
+        try:
+            row = _load_json(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict):
+            rows.append(row)
+        else:
+            skipped += 1
+    return rows, skipped
 
 
 def utf8_bytes(obj: Any) -> int:
@@ -291,7 +317,7 @@ def _valid_snapshot_verdict(data: Dict[str, Any]) -> bool:
     if any(type(data.get(key, False)) is not bool for key in incompatible):
         return False
     history = data.get("history", [])
-    if not isinstance(history, list) or (history and not isinstance(history[-1], dict)):
+    if not isinstance(history, list) or not all(isinstance(entry, dict) for entry in history):
         return False
     last = history[-1] if history else {}
     gv = data.get("goal_verified")
@@ -308,6 +334,37 @@ def _valid_snapshot_verdict(data: Dict[str, Any]) -> bool:
     return not gv or not (locked or any(data.get(key) for key in incompatible))
 
 
+def _valid_time(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def _valid_intent(data: Dict[str, Any]) -> bool:
+    pending, accepted = data.get("pending_action"), data.get("accepted_action")
+    if pending is None and accepted is None:
+        return True
+    if pending is not None and accepted is not None:
+        return False
+    intent = pending if pending is not None else accepted
+    if not isinstance(intent, dict) or not _is_valid_action_id(intent.get("action")):
+        return False
+    outcome = intent.get("outcome")
+    # Migrated two-field legacy locks still block writes. Never invent a receipt ID.
+    if (pending is not None and set(intent) == {"action", "outcome"}
+            and data.get("request_hash") is None and data.get("generation", 0) == 0):
+        return outcome == "in_flight_unknown"
+    if (not _is_valid_action_id(intent.get("id")) or intent.get("from_state") != data["state"]
+            or intent.get("side_effect") not in ("write", "destructive")
+            or not _valid_time(intent.get("started_at"))):
+        return False
+    if pending is not None:
+        return outcome == "in_flight_unknown"
+    if data.get("last_effect_delivered") is not True:
+        return False
+    reason = intent.get("closed_reason")
+    return outcome == "accepted_unverified" or (
+        outcome == "closed_unverified" and isinstance(reason, str) and bool(reason.strip()))
+
+
 def validate_snapshot(data: Any, task_id: str, source: str, *,
                       allow_mismatch: bool = False) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict):
@@ -317,18 +374,34 @@ def validate_snapshot(data: Any, task_id: str, source: str, *,
         if allow_mismatch and isinstance(stored_id, str):
             return None
         raise ValueError(f"task_id collision: requested {task_id!r}, stored {stored_id!r}")
+    attempts, generation = data.get("attempts", 0), data.get("generation", 0)
+    step, ttl = data.get("verified_at_step"), data.get("evidence_ttl")
+    digest, error = data.get("request_hash"), data.get("last_error_code")
     if (
         not _is_valid_state_name(data.get("state"))
         or not isinstance(data.get("goal"), str)
+        or not all(isinstance(data.get(k, {}), dict) for k in ("scenario", "facts", "obs"))
+        or not all(type(n) is int and n >= 0 for n in (attempts, generation))
+        or (step is not None and (type(step) is not int or not 0 <= step <= attempts))
+        or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)))
+        or (error is not None and not isinstance(error, str))
+        or not all(_valid_time(data.get(k, 0)) for k in ("created_at", "updated_at", "evidence_since"))
+        or (ttl is not None and (not _valid_time(ttl) or ttl == 0))
         or not _valid_snapshot_verdict(data)
         or not isinstance(data.get("settled_writes", []), list)
         or not all(_is_valid_action_id(a) for a in data.get("settled_writes", []))
-        or (data.get("pending_action") is not None and not isinstance(data.get("pending_action"), dict))
-        or (data.get("accepted_action") is not None and
-            (not isinstance(data["accepted_action"], dict) or data.get("pending_action") is not None))
+        or not _valid_intent(data)
     ):
         raise ValueError(f"corrupt snapshot for {task_id!r}: {source}")
     return data
+
+
+def _decode_snapshot(body: str, task_id: str, source: str, *, allow_mismatch: bool = False):
+    try:
+        data = _load_json(body)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"corrupt snapshot for {task_id!r}: {source}") from exc
+    return validate_snapshot(data, task_id, source, allow_mismatch=allow_mismatch)
 
 
 class TaskStore:
@@ -356,10 +429,10 @@ class TaskStore:
 
     def _parse_snapshot(self, path: Path, task_id: str, *, allow_mismatch: bool = False) -> Optional[Dict[str, Any]]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            body = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
             raise ValueError(f"corrupt snapshot for {task_id!r}: {path.name}") from exc
-        return validate_snapshot(data, task_id, path.name, allow_mismatch=allow_mismatch)
+        return _decode_snapshot(body, task_id, path.name, allow_mismatch=allow_mismatch)
 
     def _read_snapshot(self, task_id: str) -> Optional[Dict[str, Any]]:
         hashed = self._task_path(task_id)
@@ -377,10 +450,11 @@ class TaskStore:
     def save(self, task: TaskState) -> None:
         task.updated_at = utc_ts()
         target = self._task_path(task.task_id)
+        data = validate_snapshot(task.to_dict(), task.task_id, target.name)
         fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(self.root))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(task.to_dict(), ensure_ascii=False, indent=2))
+                f.write(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
                 f.flush()
                 os.fsync(f.fileno())
             # Retry only the atomic swap of the same flushed bytes, never the action.
@@ -415,38 +489,21 @@ class TaskStore:
         return TaskState.from_dict(data)
 
     def log_trace(self, event: Dict[str, Any]) -> None:
-        event = {"ts": utc_ts(), **event}
+        record = (compact_json({"ts": utc_ts(), **event}) + "\n").encode("utf-8")
         with self.trace_path.open("ab+") as f:
             # Delimit a torn final record before appending the next good one.
             if f.tell():
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
                     f.write(b"\n")
-            f.write((compact_json(event) + "\n").encode("utf-8"))
+            f.write(record)
 
     def read_trace(self) -> List[Dict[str, Any]]:
         self.last_skipped_trace_lines = 0
         if not self.trace_path.exists():
             return []
         with self.trace_path.open("rb") as stream:
-            return self._decode_trace(stream)
-
-    def _decode_trace(self, stream) -> List[Dict[str, Any]]:
-        rows: List[Dict[str, Any]] = []
-        for raw_line in stream:
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                line = raw_line.decode("utf-8")
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                self.last_skipped_trace_lines += 1
-                continue
-            if not isinstance(row, dict):
-                self.last_skipped_trace_lines += 1
-                continue
-            rows.append(row)
+            rows, self.last_skipped_trace_lines = _decode_trace(line for line in stream if line.strip())
         return rows
 
 
@@ -749,7 +806,8 @@ class TaskEngine:
             tid = task_id
         else:
             raise ValueError("task_id must be a non-empty string")
-        original = json.dumps([goal, scenario or {}], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        original = json.dumps([goal, scenario or {}], ensure_ascii=False, sort_keys=True,
+                              separators=(",", ":"), allow_nan=False)
         request_hash = hashlib.sha256(original.encode("utf-8")).hexdigest()
         # never overwrite or re-open an existing task on duplicate create().
         if task_id is not None and self._exists(tid):

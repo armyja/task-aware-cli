@@ -2,7 +2,7 @@
 
 # Keep this explicit so new experiments never enter the fast path by accident.
 CORE_TESTS = action_contract automatic_reads contract evidence params preview \
-             resolution store_faults store_crash conformance verdicts evaluate \
+             resolution store_faults store_crash storage_contract conformance verdicts evaluate \
              adapter_template learn
 
 check:
